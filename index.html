@@ -19,6 +19,7 @@ input[type=range]{width:110px;accent-color:#2f6fb3;cursor:pointer}
 label{font-size:13px;color:#9fb0c6;display:flex;align-items:center;gap:5px}
 #status{margin-left:auto;font-size:12px;color:#8fa1b8;max-width:44vw;text-align:right}
 #sep{width:1px;height:22px;background:#344052;margin:0 4px}
+@media (max-width:900px){#toolbar{padding:6px 8px;gap:8px}button{padding:10px 14px;font-size:14px}#status{margin-left:0;order:10;flex-basis:100%;max-width:none;text-align:left}}
 #overlay{position:fixed;inset:0;background:rgba(8,10,13,.6);display:flex;align-items:center;justify-content:center;z-index:10}
 #overlay.hidden{display:none}
 #modal{background:#1b212a;border:1px solid #344052;border-radius:10px;padding:16px 18px;min-width:320px;max-width:92vw;box-shadow:0 12px 44px rgba(0,0,0,.55)}
@@ -44,7 +45,7 @@ label{font-size:13px;color:#9fb0c6;display:flex;align-items:center;gap:5px}
   <label title="Solver effort — Gauss-Seidel iterations per frame on an exponential curve: 10% = ×1.0 (default), 100% = ×1000 (capped at 250k iters/frame). Higher effort = stiffer, less bounce, with diminishing visual returns.">Effort <input id="effortInput" type="range" min="1" max="100" step="1" value="10"><span id="effortVal">10%</span></label>
   <button id="presetBtn">4-bar demo</button>
   <button id="resetViewBtn" title="Reset zoom & pan — scroll to zoom, drag empty space or middle-drag to pan">Reset view</button>
-  <button id="clearBtn">Clear</button>
+  <button id="clearBtn" title="Remove everything (asks to confirm)">Clear</button>
   <span id="status"></span>
 </div>
 <canvas id="c"></canvas>
@@ -86,13 +87,15 @@ let W=0,H=0,DPR=1;
 let viewScale=1,viewOX=0,viewOY=0,VS=1; // camera: screen = world*viewScale + offset
 const mouse={x:0,y:0};
 let hoverP=-1,hoverL=-1;
+let announcedHover=-1;          // last bar index announced in the status line
+let lpTimer=null,lpSX=0,lpSY=0; // touch long-press (opens the same modal as right-click)
 let linkStartP=null;        // pending first endpoint of a link (object ref)
 let connectSrcP=null;       // pending joint source (object ref)
 let dragState=null;         // {kind:'p',i} | {kind:'body',li,origA,origB,startX,startY}
 let effortPct=10;           // effort slider 0-100%: exponential → ×0.51…×1000 solver iterations (10% = ×1.0 = default)
 
 const HINTS={
-  drag:'Drag joints or link bodies — the mechanism follows the constraints. Right-click a joint: angle locks, trace toggle, delete. Right-click a bar: length & delete. Scroll to zoom; drag empty space (or middle-drag) to pan.',
+  drag:'Drag joints or link bodies — the mechanism follows the constraints. Right-click (touch: long-press) a joint: angle locks, trace toggle, delete. Right-click a bar: length & delete. Scroll to zoom; drag empty space (or middle-drag) to pan.',
   link:'Click to place link endpoints (clicks near existing joints reuse them). Set a Length above to lock it. Esc clears the first point; Esc again returns to Drag.',
   ground:'Click empty space to add a fixed pivot to the background; click an existing joint to pin/unpin it. Esc returns to Drag.',
   connect:'Click two points to join them into one joint. Clicking a link body splits it at that point and joins there — a bigger hit area than the drawn bar. Esc clears the pending point; Esc again returns to Drag.',
@@ -110,7 +113,14 @@ function setMode(m){
   updateStatus();
 }
 document.querySelectorAll('[data-mode]').forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.mode)));
-document.getElementById('clearBtn').addEventListener('click',()=>{particles=[];links=[];angles=[];measures=[];measureChain=null;linkStartP=null;connectSrcP=null;dragState=null;angleSelL=null;hoverP=hoverL=-1;traces.clear();});
+const clearBtn=document.getElementById('clearBtn');
+let clearTimer=null;
+function disarmClear(){if(clearTimer){clearTimeout(clearTimer);clearTimer=null;}delete clearBtn.dataset.armed;clearBtn.textContent='Clear';clearBtn.classList.remove('active');}
+clearBtn.addEventListener('click',()=>{
+  if(clearBtn.dataset.armed){particles=[];links=[];angles=[];measures=[];measureChain=null;linkStartP=null;connectSrcP=null;dragState=null;angleSelL=null;hoverP=hoverL=-1;traces.clear();updateStatus();disarmClear();return;}
+  clearBtn.dataset.armed='1';clearBtn.textContent='Sure?';clearBtn.classList.add('active');
+  clearTimer=setTimeout(disarmClear,2500);
+});
 document.getElementById('presetBtn').addEventListener('click',preset4bar);
 // Effort slider: exponential mapping, anchored 10% → ×1.0 and 100% → ×1000.
 function effortMul(){return Math.pow(1000,(effortPct-10)/90);}
@@ -292,6 +302,7 @@ canvas.addEventListener('pointerdown',e=>{
   if(e.button===1){e.preventDefault();dragState={kind:'pan',sx:e.clientX,sy:e.clientY,ox:viewOX,oy:viewOY};canvas.classList.add('grabbing');return;}
   const x=(e.clientX-viewOX)/viewScale,y=(e.clientY-viewOY)/viewScale;mouse.x=x;mouse.y=y;
   try{canvas.setPointerCapture(e.pointerId);}catch(_){}
+  startLongPress(e);
   if(mode==='drag'){
     const pi=nearestParticle(x,y,16);
     if(pi>=0){dragState={kind:'p',i:pi};canvas.classList.add('grabbing');}
@@ -392,6 +403,7 @@ canvas.addEventListener('pointerdown',e=>{
 });
 
 canvas.addEventListener('pointermove',e=>{
+  if(lpTimer&&Math.hypot(e.clientX-lpSX,e.clientY-lpSY)>10)cancelLongPress();
   if(dragState&&dragState.kind==='pan'){
     viewOX=dragState.ox+(e.clientX-dragState.sx);viewOY=dragState.oy+(e.clientY-dragState.sy);
     return;
@@ -399,14 +411,26 @@ canvas.addEventListener('pointermove',e=>{
   const x=(e.clientX-viewOX)/viewScale,y=(e.clientY-viewOY)/viewScale;mouse.x=x;mouse.y=y;
   hoverP=nearestParticle(x,y,16);
   hoverL=hoverP<0?nearestLink(x,y,10):-1;
+  if(hoverL!==announcedHover){
+    announcedHover=hoverL;
+    if(hoverL>=0)updateStatus('Bar #'+(hoverL+1)+' hovered — Delete removes it; right-click (touch: long-press) for options.');
+    else updateStatus();
+  }
   if(mode==='link'&&linkStartP){
     const s=snappedMouse();
     updateStatus(Math.round(Math.hypot(s.x-linkStartP.x,s.y-linkStartP.y)));
   }
 });
 
+function cancelLongPress(){if(lpTimer){clearTimeout(lpTimer);lpTimer=null;}}
+function startLongPress(e){
+  if(e.pointerType!=='touch')return;
+  cancelLongPress();
+  lpSX=e.clientX;lpSY=e.clientY;
+  lpTimer=setTimeout(()=>{lpTimer=null;endDrag();contextAction(lpSX,lpSY);},500);
+}
 function endDrag(){dragState=null;canvas.classList.remove('grabbing');}
-canvas.addEventListener('pointerup',endDrag); // left click is drag/tool input only — modals open on right-click
+canvas.addEventListener('pointerup',()=>{cancelLongPress();endDrag();}); // left click is drag/tool input only — modals open on right-click (or touch long-press)
 
 // ---------- point trace: click a joint to trail its path, fading out over TRACE_MS ----------
 function toggleTrace(p){
@@ -442,12 +466,11 @@ function drawTraces(now){
     }
   });
 }
-canvas.addEventListener('pointercancel',endDrag);
-window.addEventListener('blur',endDrag);
+canvas.addEventListener('pointercancel',()=>{cancelLongPress();endDrag();});
+window.addEventListener('blur',()=>{cancelLongPress();endDrag();});
 
-canvas.addEventListener('contextmenu',e=>{
-  e.preventDefault();
-  const x=(e.clientX-viewOX)/viewScale,y=(e.clientY-viewOY)/viewScale;
+function contextAction(sx,sy){
+  const x=(sx-viewOX)/viewScale,y=(sy-viewOY)/viewScale;
   if(mode==='measure'){
     let ci=-1,cd=14/viewScale;
     measures.forEach((ch,j)=>{
@@ -466,7 +489,8 @@ canvas.addEventListener('contextmenu',e=>{
   if(pi>=0){openJointModal(particles[pi]);return;}
   const li=nearestLink(x,y,10);
   if(li>=0){openBarModal(li);return;}
-});
+}
+canvas.addEventListener('contextmenu',e=>{e.preventDefault();contextAction(e.clientX,e.clientY);});
 
 // Wheel zoom centered on the cursor. Lengths stay in world units: at zoom 1, 1 unit = 1 px.
 canvas.addEventListener('wheel',e=>{
@@ -484,7 +508,7 @@ window.addEventListener('keydown',e=>{
     if(e.key==='Escape')closeModal();
     return;
   }
-  if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;
+  if(e.target&&(e.target.tagName==='TEXTAREA'||(e.target.tagName==='INPUT'&&e.target.type!=='range')))return; // range sliders don't swallow mode shortcuts
   const k=e.key.toLowerCase();
   if(k==='v')setMode('drag');
   else if(k==='l')setMode('link');
@@ -597,6 +621,13 @@ function draw(){
   drawAngleLocks();
   drawMeasures();
 
+  // screen-space overlay: empty-state hint
+  if(!links.length&&!particles.length&&!measures.length){
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    ctx.fillStyle='#6d829e';ctx.font='14px system-ui,sans-serif';ctx.textAlign='center';
+    ctx.fillText('Empty — press the 4-bar demo, or pick a tool above and start clicking',W/2,H/2);
+  }
+
   requestAnimationFrame(draw);
 }
 
@@ -684,7 +715,7 @@ function openBarModal(li){
   mDeleteBtn.textContent='Delete bar';
   mAngleRows.innerHTML='';
   const d=document.createElement('div');d.className='mhint';
-  d.textContent='Angle locks between bars live in the joint modal — right-click a joint.';
+  d.textContent='Angle locks between bars live in the joint modal — right-click a joint (touch: long-press).';
   mAngleRows.append(d);
   overlay.classList.remove('hidden');
   mLen.focus();mLen.select();
@@ -779,6 +810,7 @@ mDeleteBtn.addEventListener('click',()=>{
 document.getElementById('mClose').addEventListener('click',closeModal);
 overlay.addEventListener('pointerdown',e=>{if(e.target===overlay)closeModal();});
 mLen.addEventListener('keydown',e=>{if(e.key==='Enter')applyModal();});
+[lenInput,angInput].forEach(inp=>inp.addEventListener('keydown',e=>{if(e.key==='Enter')inp.blur();})); // Enter leaves the field so mode shortcuts work again
 
 // ---------- demo preset: crank-rocker four-bar ----------
 function preset4bar(){
