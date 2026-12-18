@@ -1,0 +1,811 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Linkage Simulator</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#14171c;font-family:system-ui,-apple-system,sans-serif;color:#dfe6ef;user-select:none;-webkit-user-select:none}
+#c{display:block;touch-action:none}
+#c.tool{cursor:crosshair}
+#c.grabbing{cursor:grabbing}
+#toolbar{position:fixed;top:0;left:0;right:0;display:flex;gap:6px;align-items:center;padding:8px 10px;background:rgba(18,21,26,.94);border-bottom:1px solid #2a303a;flex-wrap:wrap;z-index:5}
+button{background:#232a34;color:#dfe6ef;border:1px solid #344052;border-radius:6px;padding:6px 10px;cursor:pointer;font-size:13px}
+button:hover{background:#2c3542}
+button.active{background:#2f6fb3;border-color:#5a9ce0;color:#fff}
+input[type=number]{width:84px;background:#1a1f26;color:#dfe6ef;border:1px solid #344052;border-radius:6px;padding:6px;box-sizing:border-box}
+input[type=range]{width:110px;accent-color:#2f6fb3;cursor:pointer}
+#effortVal{font-size:12px;color:#8fa1b8;min-width:56px;text-align:right;font-variant-numeric:tabular-nums}
+label{font-size:13px;color:#9fb0c6;display:flex;align-items:center;gap:5px}
+#status{margin-left:auto;font-size:12px;color:#8fa1b8;max-width:44vw;text-align:right}
+#sep{width:1px;height:22px;background:#344052;margin:0 4px}
+#overlay{position:fixed;inset:0;background:rgba(8,10,13,.6);display:flex;align-items:center;justify-content:center;z-index:10}
+#overlay.hidden{display:none}
+#modal{background:#1b212a;border:1px solid #344052;border-radius:10px;padding:16px 18px;min-width:320px;max-width:92vw;box-shadow:0 12px 44px rgba(0,0,0,.55)}
+#modal h3{margin:0 0 10px;font-size:14px;color:#cfe0f4;font-weight:600}
+.mrow{display:flex;align-items:center;gap:6px;margin:7px 0;font-size:13px;color:#9fb0c6}
+.mrow input{width:96px}
+.mhint{font-size:12px;color:#6d829e;margin:6px 0}
+#mBtns{display:flex;gap:8px;margin-top:14px;justify-content:flex-end}
+</style>
+</head>
+<body>
+<div id="toolbar">
+  <button data-mode="drag" class="active" title="Drag joints and link bodies (V)">Drag (V)</button>
+  <button data-mode="link" title="Add links between two points (L)">Link (L)</button>
+  <button data-mode="ground" title="Pin points to the background (G)">Ground (G)</button>
+  <button data-mode="connect" title="Join two points into one joint; clicking a link body splits it there (C)">Joint (C)</button>
+  <button data-mode="angle" title="Lock the angle between two bars sharing a joint, e.g. 180° to make them perfectly straight (A)">Angle (A)</button>
+  <button data-mode="measure" title="Dotted measuring chains: click joints to read live lengths and angles without constraining anything (M)">Measure (M)</button>
+  <div id="sep"></div>
+  <label>Length <input id="lenInput" type="number" min="1" step="1" placeholder="auto"></label>
+  <label>Angle° <input id="angInput" type="number" step="any" placeholder="current"></label>
+  <div id="sep"></div>
+  <label title="Solver effort — Gauss-Seidel iterations per frame on an exponential curve: 10% = ×1.0 (default), 100% = ×1000 (capped at 250k iters/frame). Higher effort = stiffer, less bounce, with diminishing visual returns.">Effort <input id="effortInput" type="range" min="1" max="100" step="1" value="10"><span id="effortVal">10%</span></label>
+  <button id="presetBtn">4-bar demo</button>
+  <button id="resetViewBtn" title="Reset zoom & pan — scroll to zoom, drag empty space or middle-drag to pan">Reset view</button>
+  <button id="clearBtn">Clear</button>
+  <span id="status"></span>
+</div>
+<canvas id="c"></canvas>
+<div id="overlay" class="hidden">
+  <div id="modal">
+    <h3 id="mTitle">Bar</h3>
+    <div class="mrow" id="mLenRow"><span>Length</span><input id="mLen" type="number" min="1" step="1"></div>
+    <div id="mAngleRows"></div>
+    <div id="mBtns">
+      <button id="mApply">Apply</button>
+      <button id="mDelete">Delete bar</button>
+      <button id="mClose">Close</button>
+    </div>
+  </div>
+</div>
+<script>
+"use strict";
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+const statusEl=document.getElementById('status');
+const lenInput=document.getElementById('lenInput');
+const angInput=document.getElementById('angInput');
+
+// ---------- state ----------
+let particles=[];            // {x,y,pin}  (pin: 0 free, 1 fixed to background); slots may be null after deletes
+let links=[];               // {a,b,len} indices into particles
+let angles=[];              // {l1,l2,pivot,target} angle locks between two bars sharing a joint (object refs)
+let angleSelL=null;         // pending first bar for the angle tool
+let measures=[];             // committed measuring chains: {pts:[particleRef,...]}
+let measureChain=null;       // chain currently being built in measure mode
+const traces=new Map();      // particle -> [{x,y,t}] trail samples, newest last
+const TRACE_MS=10000;        // trace fade lifetime
+let modalLink=null;          // link index shown in the bar-edit modal
+let modalJointP=null;        // particle shown in the joint modal (object ref)
+let modalRows=[];            // [{oi,inp}] angle rows in the bar modal; [{i,j,inp}] in the joint modal
+let mode='drag';
+let W=0,H=0,DPR=1;
+let viewScale=1,viewOX=0,viewOY=0,VS=1; // camera: screen = world*viewScale + offset
+const mouse={x:0,y:0};
+let hoverP=-1,hoverL=-1;
+let linkStartP=null;        // pending first endpoint of a link (object ref)
+let connectSrcP=null;       // pending joint source (object ref)
+let dragState=null;         // {kind:'p',i} | {kind:'body',li,origA,origB,startX,startY}
+let effortPct=10;           // effort slider 0-100%: exponential → ×0.51…×1000 solver iterations (10% = ×1.0 = default)
+
+const HINTS={
+  drag:'Drag joints or link bodies — the mechanism follows the constraints. Right-click a joint: angle locks, trace toggle, delete. Right-click a bar: length & delete. Scroll to zoom; drag empty space (or middle-drag) to pan.',
+  link:'Click to place link endpoints (clicks near existing joints reuse them). Set a Length above to lock it. Esc clears the first point; Esc again returns to Drag.',
+  ground:'Click empty space to add a fixed pivot to the background; click an existing joint to pin/unpin it. Esc returns to Drag.',
+  connect:'Click two points to join them into one joint. Clicking a link body splits it at that point and joins there — a bigger hit area than the drawn bar. Esc clears the pending point; Esc again returns to Drag.',
+  angle:'Click two bars that share a joint to lock the angle between them (e.g. type 180 in Angle° for two perfectly straight bars). Click the same pair again to unlock. Angle° box: exact target; empty locks the current angle. Esc clears the selection; Esc again returns to Drag.',
+  measure:'Click joints in sequence to build a dotted measuring chain: each segment shows its live length, each interior corner its live angle — nothing is constrained. Click empty space, Esc (twice) or a mode switch to finish; right-click a chain to remove it.'
+};
+function updateStatus(extra){statusEl.textContent=HINTS[mode]+(extra?'  •  '+extra:'');}
+
+function setMode(m){
+  if(measureChain&&measureChain.pts.length>1)measures.push(measureChain);
+  measureChain=null;
+  mode=m;linkStartP=null;connectSrcP=null;dragState=null;angleSelL=null;
+  document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===m));
+  canvas.classList.toggle('tool',m!=='drag');
+  updateStatus();
+}
+document.querySelectorAll('[data-mode]').forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.mode)));
+document.getElementById('clearBtn').addEventListener('click',()=>{particles=[];links=[];angles=[];measures=[];measureChain=null;linkStartP=null;connectSrcP=null;dragState=null;angleSelL=null;hoverP=hoverL=-1;traces.clear();});
+document.getElementById('presetBtn').addEventListener('click',preset4bar);
+// Effort slider: exponential mapping, anchored 10% → ×1.0 and 100% → ×1000.
+function effortMul(){return Math.pow(1000,(effortPct-10)/90);}
+const effortInput=document.getElementById('effortInput');
+const effortValEl=document.getElementById('effortVal');
+function syncEffort(){effortValEl.textContent=effortPct+'%';}
+effortInput.addEventListener('input',()=>{effortPct=+effortInput.value||0;syncEffort();});
+syncEffort();
+document.getElementById('resetViewBtn').addEventListener('click',()=>{viewScale=1;viewOX=0;viewOY=0;});
+
+// ---------- geometry helpers ----------
+function resize(){DPR=window.devicePixelRatio||1;W=window.innerWidth;H=window.innerHeight;canvas.width=Math.round(W*DPR);canvas.height=Math.round(H*DPR);canvas.style.width=W+'px';canvas.style.height=H+'px';}
+window.addEventListener('resize',resize);resize();
+
+function addP(x,y,pin){particles.push({x:x,y:y,pin:pin||0});return particles.length-1;}
+function addLink(ia,ib){const a=particles[ia],b=particles[ib];links.push({a:ia,b:ib,len:Math.max(1,Math.hypot(b.x-a.x,b.y-a.y))});}
+
+function nearestParticle(x,y,r){r/=viewScale;let best=-1,bd=r*r;for(let i=0;i<particles.length;i++){const p=particles[i];if(!p)continue;const d=(p.x-x)*(p.x-x)+(p.y-y)*(p.y-y);if(d<bd){bd=d;best=i;}}return best;}
+function segDist(px,py,ax,ay,bx,by){const dx=bx-ax,dy=by-ay;const l2=dx*dx+dy*dy;if(l2===0)return Math.hypot(px-ax,py-ay);let t=((px-ax)*dx+(py-ay)*dy)/l2;t=Math.max(0,Math.min(1,t));return Math.hypot(px-(ax+dx*t),py-(ay+dy*t));}
+function nearestLink(x,y,r){r/=viewScale;let best=-1,bd=r;links.forEach((L,i)=>{const a=particles[L.a],b=particles[L.b];if(!a||!b)return;const d=segDist(x,y,a.x,a.y,b.x,b.y);if(d<bd){bd=d;best=i;}});return best;}
+
+// Index of the particle shared by two links, or -1.
+function sharedEndpoint(li,lj){
+  const A=typeof li==='number'?links[li]:li, B=typeof lj==='number'?links[lj]:lj;
+  if(A.a===B.a)return A.a;
+  if(A.a===B.b)return A.a;
+  if(A.b===B.a)return A.b;
+  if(A.b===B.b)return A.b;
+  return -1;
+}
+// Signed angle (rad) from vector P->A to vector P->B.
+function signedAngleAt(P,A,B){const ux=A.x-P.x,uy=A.y-P.y,vx=B.x-P.x,vy=B.y-P.y;return Math.atan2(ux*vy-uy*vx,ux*vx+uy*vy);}
+function angleValid(A){return links.indexOf(A.l1)>=0&&links.indexOf(A.l2)>=0&&particles.indexOf(A.pivot)>=0;}
+function anglePairIndex(l1,l2){return angles.findIndex(A=>(A.l1===l1&&A.l2===l2)||(A.l1===l2&&A.l2===l1));}
+function fmtDeg(rad){return ((((rad*180/Math.PI)%360)+360)%360).toFixed(1)+'°';}
+// Pin-aware distance projection between two particles, same math as the link loop.
+function projectDistance(a,b,len){
+  if(!a||!b)return;
+  let dx=b.x-a.x,dy=b.y-a.y;
+  let d=Math.hypot(dx,dy);
+  if(d<1e-9){dx=1e-9;dy=0;d=1e-9;}
+  const diff=(d-len)/d;
+  if(a.pin&&b.pin){
+    // Impossible situation: both ends are grounded, so the constraint cannot
+    // be satisfied by moving free particles. Grounded joints yield here —
+    // split the correction evenly between them.
+    const hx=dx*diff*0.5,hy=dy*diff*0.5;
+    a.x+=hx;a.y+=hy;b.x-=hx;b.y-=hy;
+  }
+  else if(a.pin){b.x-=dx*diff;b.y-=dy*diff;}
+  else if(b.pin){a.x+=dx*diff;a.y+=dy*diff;}
+  else{
+    const hx=dx*diff*0.5,hy=dy*diff*0.5;
+    a.x+=hx;a.y+=hy;b.x-=hx;b.y-=hy;
+  }
+}
+
+// Compact array after removing particles; remap link indices; drop degenerate links.
+function rebuild(){
+  const map=new Map();const np=[];
+  particles.forEach((p,i)=>{if(p){map.set(i,np.length);np.push(p);}});
+  particles=np;
+  for(const L of links){L.a=map.get(L.a);L.b=map.get(L.b);}
+  links=links.filter(L=>L.a!=null&&L.b!=null&&L.a!==L.b);
+  // Links between two pinned particles are never enforced by the solver,
+  // so keep their stored length equal to the actual geometry.
+  for(const L of links){
+    const a=particles[L.a],b=particles[L.b];
+    if(a&&b&&a.pin&&b.pin)L.len=Math.max(1,Math.hypot(b.x-a.x,b.y-a.y));
+  }
+  hoverP=-1;hoverL=-1;
+  if(linkStartP&&particles.indexOf(linkStartP)<0)linkStartP=null;
+  if(connectSrcP&&particles.indexOf(connectSrcP)<0)connectSrcP=null;
+}
+
+// Split a link at the closest point to (x,y); returns index of the new particle.
+function splitLink(li,x,y){
+  const L=links[li];const a=particles[L.a],b=particles[L.b];
+  const dx=b.x-a.x,dy=b.y-a.y;const l2=dx*dx+dy*dy||1e-9;
+  let t=((x-a.x)*dx+(y-a.y)*dy)/l2;t=Math.max(0.02,Math.min(0.98,t));
+  const px=a.x+dx*t,py=a.y+dy*t;
+  const ni=addP(px,py,0);
+  links[li]={a:L.a,b:ni,len:Math.max(1,Math.hypot(px-a.x,py-a.y))};
+  links.push({a:ni,b:L.b,len:Math.max(1,Math.hypot(b.x-px,b.y-py))});
+  return ni;
+}
+
+// Merge particle `gone` into `keep` (they become one joint).
+function mergeInto(keep,gone){
+  if(!keep||!gone||keep===gone)return;
+  const ki=particles.indexOf(keep),gi=particles.indexOf(gone);
+  if(ki<0||gi<0)return;
+  if(traces.has(gone)){traces.set(keep,traces.get(gone));traces.delete(gone);}
+  keep.pin=keep.pin||gone.pin;
+  for(const L of links){if(L.a===gi)L.a=ki;if(L.b===gi)L.b=ki;}
+  particles[gi]=null;
+  rebuild();
+}
+
+// ---------- solver (position-based constraint projection) ----------
+function solve(){
+  // Apply the drag input once per solve() call, then relax purely through
+  // projections. Pulling the dragged point toward the mouse (instead of
+  // hard-setting it) lets constraint projection hold it at the boundary of
+  // its feasible region when the target is unreachable — the mechanism
+  // resists instead of stretching links.
+  if(dragState){
+    if(dragState.kind==='p'){
+      const p=particles[dragState.i];
+      if(p){p.x+=(mouse.x-p.x)*0.35;p.y+=(mouse.y-p.y)*0.35;}
+    }else{
+      const L=links[dragState.li];
+      if(L){
+        const a=particles[L.a],b=particles[L.b];
+        const tdx=mouse.x-dragState.startX,tdy=mouse.y-dragState.startY;
+        const ddx=tdx-dragState.lastDX,ddy=tdy-dragState.lastDY;
+        // Grounded ends stay put: only free ends follow the drag.
+        if(a&&!a.pin){a.x+=ddx;a.y+=ddy;}
+        if(b&&!b.pin){b.x+=ddx;b.y+=ddy;}
+        dragState.lastDX=tdx;dragState.lastDY=tdy;
+      }
+    }
+  }
+  // An angle lock whose target is 0 or 180 deg forces a collapsed (tangent)
+  // constraint triangle: the law-of-cosines virtual distance then becomes
+  // redundant with the two bar-length constraints, and Gauss-Seidel creeps at
+  // only ~O(1/sqrt(k)) toward it. Detect that degeneracy (sin target ~ 0) and
+  // spend a much larger iteration budget on it; ordinary angles stay cheap.
+  let degen=false;
+  for(const A of angles){if(Math.abs(Math.sin(A.target))<0.1){degen=true;break;}}
+  // Effort scales the iteration budget exponentially (see effortMul). Cap the
+  // per-frame total: the degenerate 0/180° case at ×1000 would be 6M iters
+  // (~5 s/frame — the UI looks frozen), and past ~250k iterations extra effort
+  // has little visual effect anyway.
+  const iters=Math.min(Math.max(1,Math.round((degen?6000:60)*effortMul())),250000);
+  for(let k=0;k<iters;k++){
+    for(const L of links){
+      projectDistance(particles[L.a],particles[L.b],L.len);
+    }
+    // Angle locks, enforced as virtual distance constraints via the law of
+    // cosines: a triangle with sides |pa-P|=La, |pb-P|=Lb (the two rigid
+    // bar lengths) and |pa-pb| = sqrt(La²+Lb²-2·La·Lb·cosθ) has angle θ at P.
+    // Using the bars' stored lengths (constant unless the user edits them)
+    // keeps every constraint a fixed-target distance projection, so the
+    // solver stays uniformly convergent.
+    if(angles.length){
+      angles=angles.filter(angleValid);
+      for(const A of angles){
+        const li1=links.indexOf(A.l1),li2=links.indexOf(A.l2);
+        if(li1<0||li2<0)continue;
+        const pi=sharedEndpoint(li1,li2);
+        if(pi<0)continue;
+        const P=particles[pi];
+        const pa=particles[A.l1.a===pi?A.l1.b:A.l1.a];
+        const pb=particles[A.l2.a===pi?A.l2.b:A.l2.a];
+        if(!pa||!pb)continue;
+        const La=A.l1.len,Lb=A.l2.len;
+        if(La<1e-6||Lb<1e-6)continue;
+        const tl=Math.sqrt(Math.max(0,La*La+Lb*Lb-2*La*Lb*Math.cos(A.target)));
+        projectDistance(pa,pb,tl);
+      }
+    }
+  }
+}
+
+// ---------- interaction ----------
+function snappedMouse(){
+  const want=parseFloat(lenInput.value);
+  if(mode==='link'&&linkStartP&&want>0){
+    const dx=mouse.x-linkStartP.x,dy=mouse.y-linkStartP.y;
+    const d=Math.hypot(dx,dy)||1;
+    return {x:linkStartP.x+dx/d*want,y:linkStartP.y+dy/d*want};
+  }
+  return mouse;
+}
+
+canvas.addEventListener('pointerdown',e=>{
+  if(e.button===2)return; // right button handled by contextmenu
+  if(e.button===1){e.preventDefault();dragState={kind:'pan',sx:e.clientX,sy:e.clientY,ox:viewOX,oy:viewOY};canvas.classList.add('grabbing');return;}
+  const x=(e.clientX-viewOX)/viewScale,y=(e.clientY-viewOY)/viewScale;mouse.x=x;mouse.y=y;
+  try{canvas.setPointerCapture(e.pointerId);}catch(_){}
+  if(mode==='drag'){
+    const pi=nearestParticle(x,y,16);
+    if(pi>=0){dragState={kind:'p',i:pi};canvas.classList.add('grabbing');}
+    else{
+      const li=nearestLink(x,y,10);
+      if(li>=0){
+        dragState={kind:'body',li:li,lastDX:0,lastDY:0,startX:x,startY:y};
+        canvas.classList.add('grabbing');
+      }else{
+        dragState={kind:'pan',sx:e.clientX,sy:e.clientY,ox:viewOX,oy:viewOY};
+        canvas.classList.add('grabbing');
+      }
+    }
+  }else if(mode==='link'){
+    let idx=nearestParticle(x,y,14);
+    if(idx<0)idx=addP(x,y,0);
+    if(!linkStartP){linkStartP=particles[idx];updateStatus('First endpoint set — click the second one.');}
+    else{
+      if(particles[idx]===linkStartP)return;
+      const a=linkStartP,b=particles[idx];
+      const want=parseFloat(lenInput.value);
+      let len=Math.hypot(b.x-a.x,b.y-a.y);
+      if(want>0){
+        len=want;
+        const dx=b.x-a.x,dy=b.y-a.y;const d=Math.hypot(dx,dy)||1;
+        b.x=a.x+dx/d*want;b.y=a.y+dy/d*want;
+      }
+      links.push({a:particles.indexOf(a),b:idx,len:Math.max(1,len)});
+      linkStartP=b; // chain: next link starts here
+      updateStatus('Link added ('+Math.round(Math.max(1,len))+'). Click another point to chain, Esc to finish.');
+    }
+  }else if(mode==='ground'){
+    const idx=nearestParticle(x,y,16);
+    if(idx>=0){const p=particles[idx];p.pin=p.pin?0:1;}
+    else addP(x,y,1);
+  }else if(mode==='connect'){
+    const ti=nearestParticle(x,y,16);
+    if(!connectSrcP){
+      if(ti>=0)connectSrcP=particles[ti];
+      else{
+        const li=nearestLink(x,y,18);
+        if(li>=0){connectSrcP=particles[splitLink(li,x,y)];updateStatus('Bar split — a new joint sits at that point. Click the joint you want to merge it with (Esc cancels).');}
+        else updateStatus('Click a joint (or a link body to split it) to start.');
+      }
+    }else{
+      if(ti>=0){
+        const tgt=particles[ti];
+        if(tgt&&tgt!==connectSrcP){mergeInto(connectSrcP,tgt);connectSrcP=null;updateStatus('Joint made — click a first point to join another pair.');}
+        else updateStatus('That is the same joint — click the other point to join, or Esc.');
+      }else{
+        const li=nearestLink(x,y,18);
+        if(li>=0){
+          const ni=splitLink(li,x,y);
+          mergeInto(connectSrcP,particles[ni]);
+          connectSrcP=null;updateStatus('Bar split and joined at that point — click a first point to join another pair.');
+        }else updateStatus('Click a joint or a bar to join.');
+      }
+    }
+  }else if(mode==='angle'){
+    const li=nearestLink(x,y,14);
+    if(li<0){angleSelL=null;updateStatus('Click a bar to start.');}
+    else if(!angleSelL){angleSelL=links[li];updateStatus('Bar #'+(li+1)+' selected — click a second bar that shares a joint with it.');}
+    else if(angleSelL===links[li]){angleSelL=null;updateStatus('Cancelled.');}
+    else{
+      const pi=sharedEndpoint(angleSelL,links[li]);
+      if(pi<0){angleSelL=null;updateStatus('Those bars share no joint — use Joint (C) to connect them first.');}
+      else{
+        const pair=anglePairIndex(angleSelL,links[li]);
+        if(pair>=0){angles.splice(pair,1);updateStatus('Angle lock removed.');}
+        else{
+          const l1=angleSelL,l2=links[li];
+          const P=particles[pi];
+          const pa=particles[l1.a===pi?l1.b:l1.a];
+          const pb=particles[l2.a===pi?l2.b:l2.a];
+          let target=signedAngleAt(P,pa,pb);
+          const av=parseFloat(angInput.value);
+          if(isFinite(av))target=av*Math.PI/180;
+          angles.push({l1:l1,l2:l2,pivot:P,target:target});
+          solve();
+          updateStatus('Angle locked at '+fmtDeg(target)+'.');
+        }
+        angleSelL=null;
+      }
+    }
+  }else if(mode==='measure'){
+    const pi=nearestParticle(x,y,16);
+    if(pi<0){
+      if(measureChain&&measureChain.pts.length>1)measures.push(measureChain);
+      measureChain=null;
+      updateStatus('Chain finished — click a joint to start a new one.');
+      return;
+    }
+    const p=particles[pi];
+    if(!measureChain){measureChain={pts:[p]};updateStatus('Click more joints to extend the measuring chain.');}
+    else if(measureChain.pts[measureChain.pts.length-1]===p){updateStatus('Already on that joint — click a different one.');}
+    else{measureChain.pts.push(p);}
+  }
+});
+
+canvas.addEventListener('pointermove',e=>{
+  if(dragState&&dragState.kind==='pan'){
+    viewOX=dragState.ox+(e.clientX-dragState.sx);viewOY=dragState.oy+(e.clientY-dragState.sy);
+    return;
+  }
+  const x=(e.clientX-viewOX)/viewScale,y=(e.clientY-viewOY)/viewScale;mouse.x=x;mouse.y=y;
+  hoverP=nearestParticle(x,y,16);
+  hoverL=hoverP<0?nearestLink(x,y,10):-1;
+  if(mode==='link'&&linkStartP){
+    const s=snappedMouse();
+    updateStatus(Math.round(Math.hypot(s.x-linkStartP.x,s.y-linkStartP.y)));
+  }
+});
+
+function endDrag(){dragState=null;canvas.classList.remove('grabbing');}
+canvas.addEventListener('pointerup',endDrag); // left click is drag/tool input only — modals open on right-click
+
+// ---------- point trace: click a joint to trail its path, fading out over TRACE_MS ----------
+function toggleTrace(p){
+  if(!p)return;
+  if(traces.has(p)){traces.delete(p);updateStatus('Trace off.');}
+  else{traces.set(p,[]);updateStatus('Tracing joint — its path fades out over 10 s. Toggle it again in the joint modal (right-click the joint) to stop.');}
+}
+function sampleTraces(now){
+  traces.forEach((pts,p)=>{
+    if(particles.indexOf(p)<0){traces.delete(p);return;}
+    while(pts.length&&now-pts[0].t>TRACE_MS)pts.shift();
+    if(!pts.length)pts.push({x:p.x,y:p.y,t:now});
+    else{
+      const last=pts[pts.length-1];
+      if(Math.abs(p.x-last.x)>0.75||Math.abs(p.y-last.y)>0.75){
+        pts.push({x:p.x,y:p.y,t:now});
+        if(pts.length>4000)pts.shift();
+      }
+    }
+  });
+}
+function drawTraces(now){
+  if(!traces.size)return;
+  ctx.lineCap='round';ctx.lineJoin='round';
+  traces.forEach(pts=>{
+    for(let k=1;k<pts.length;k++){
+      const a=pts[k-1],b=pts[k];
+      const al=Math.max(0,1-(now-b.t)/TRACE_MS);
+      if(al<=0)continue;
+      ctx.strokeStyle='rgba(196,132,252,'+(al*0.9).toFixed(3)+')';
+      ctx.lineWidth=2*VS;
+      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+    }
+  });
+}
+canvas.addEventListener('pointercancel',endDrag);
+window.addEventListener('blur',endDrag);
+
+canvas.addEventListener('contextmenu',e=>{
+  e.preventDefault();
+  const x=(e.clientX-viewOX)/viewScale,y=(e.clientY-viewOY)/viewScale;
+  if(mode==='measure'){
+    let ci=-1,cd=14/viewScale;
+    measures.forEach((ch,j)=>{
+      for(let k=0;k<ch.pts.length-1;k++){
+        const a=ch.pts[k],b=ch.pts[k+1];
+        if(!a||!b)continue;
+        const d=segDist(x,y,a.x,a.y,b.x,b.y);
+        if(d<cd){cd=d;ci=j;}
+      }
+    });
+    if(ci>=0){measures.splice(ci,1);return;}
+    if(measureChain){measureChain=null;updateStatus('Chain discarded.');}
+    return;
+  }
+  const pi=nearestParticle(x,y,16);
+  if(pi>=0){openJointModal(particles[pi]);return;}
+  const li=nearestLink(x,y,10);
+  if(li>=0){openBarModal(li);return;}
+});
+
+// Wheel zoom centered on the cursor. Lengths stay in world units: at zoom 1, 1 unit = 1 px.
+canvas.addEventListener('wheel',e=>{
+  e.preventDefault();
+  let dy=e.deltaY;if(e.deltaMode===1)dy*=16;
+  const ns=Math.max(0.05,Math.min(40,viewScale*Math.exp(-dy*0.0015)));
+  const k=ns/viewScale;
+  viewOX=e.clientX-(e.clientX-viewOX)*k;
+  viewOY=e.clientY-(e.clientY-viewOY)*k;
+  viewScale=ns;
+},{passive:false});
+
+window.addEventListener('keydown',e=>{
+  if(!overlay.classList.contains('hidden')){
+    if(e.key==='Escape')closeModal();
+    return;
+  }
+  if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;
+  const k=e.key.toLowerCase();
+  if(k==='v')setMode('drag');
+  else if(k==='l')setMode('link');
+  else if(k==='g')setMode('ground');
+  else if(k==='c')setMode('connect');
+  else if(k==='a')setMode('angle');
+  else if(k==='m')setMode('measure');
+  else if(k==='escape'){
+    // Staged exit: the first Esc clears the active tool's pending selection,
+    // the next one (tool now idle) returns to Drag.
+    let pending=false;
+    if(mode==='link'&&linkStartP){linkStartP=null;pending=true;}
+    else if(mode==='connect'&&connectSrcP){connectSrcP=null;pending=true;}
+    else if(mode==='angle'&&angleSelL){angleSelL=null;pending=true;}
+    else if(mode==='measure'&&measureChain){if(measureChain.pts.length>1)measures.push(measureChain);measureChain=null;pending=true;}
+    if(pending)updateStatus('Tool idle — press Esc again for Drag.');
+    else if(mode!=='drag')setMode('drag');
+  }
+  else if(k==='delete'||k==='backspace'){if(hoverL>=0){links.splice(hoverL,1);hoverL=-1;}}
+});
+
+// ---------- drawing ----------
+function drawGroundSymbol(p){
+  ctx.strokeStyle='#e8a33d';ctx.fillStyle='#e8a33d';ctx.lineWidth=2*VS;
+  ctx.beginPath();ctx.arc(p.x,p.y,5.5*VS,0,Math.PI*2);ctx.fill();
+  ctx.beginPath();ctx.moveTo(p.x-15*VS,p.y+11*VS);ctx.lineTo(p.x+15*VS,p.y+11*VS);ctx.stroke();
+  for(let k=-1;k<=1;k++){
+    ctx.beginPath();ctx.moveTo(p.x+k*10*VS-3*VS,p.y+11*VS);ctx.lineTo(p.x+k*10*VS+5*VS,p.y+3*VS);ctx.stroke();
+  }
+}
+
+function draw(){
+  if(dragState||angles.length)solve();
+  VS=1/viewScale; // screen-constant sizes: multiply drawing dimensions by VS
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.fillStyle='#14171c';ctx.fillRect(0,0,W,H);
+  ctx.setTransform(DPR*viewScale,0,0,DPR*viewScale,DPR*viewOX,DPR*viewOY);
+
+  // grid (world-space lines; spacing doubles while zoomed out so it stays readable)
+  let g=40;while(g*viewScale<12)g*=2;
+  const wx0=(0-viewOX)/viewScale,wx1=(W-viewOX)/viewScale,wy0=(0-viewOY)/viewScale,wy1=(H-viewOY)/viewScale;
+  ctx.strokeStyle='#1c222b';ctx.lineWidth=VS;ctx.beginPath();
+  for(let x=Math.floor(wx0/g)*g;x<=wx1;x+=g){ctx.moveTo(x,wy0);ctx.lineTo(x,wy1);}
+  for(let y=Math.floor(wy0/g)*g;y<=wy1;y+=g){ctx.moveTo(wx0,y);ctx.lineTo(wx1,y);}
+  ctx.stroke();
+
+  // links
+  ctx.lineCap='round';
+  links.forEach((L,i)=>{
+    const a=particles[L.a],b=particles[L.b];
+    if(!a||!b)return;
+    const hot=(i===hoverL);
+    const sel=(L===angleSelL);
+    ctx.strokeStyle=hot?'#e8a33d':(sel?'#e8d43d':'#4a7dbf');
+    ctx.lineWidth=(hot?7:5)*VS;
+    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+    const mx=(a.x+b.x)/2,my=(a.y+b.y)/2;
+    ctx.fillStyle=hot?'#e8a33d':'#6d829e';
+    ctx.font=(11*VS)+'px system-ui,sans-serif';ctx.textAlign='center';
+    ctx.fillText(Math.round(L.len),mx,my-9*VS);
+  });
+
+  // pending link preview
+  if(mode==='link'&&linkStartP){
+    const s=snappedMouse();
+    ctx.setLineDash([7*VS,6*VS]);ctx.strokeStyle='#7fb2e8';ctx.lineWidth=2*VS;
+    ctx.beginPath();ctx.moveTo(linkStartP.x,linkStartP.y);ctx.lineTo(s.x,s.y);ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle='#9fc3ea';ctx.font=(12*VS)+'px system-ui,sans-serif';ctx.textAlign='left';
+    ctx.fillText(Math.round(Math.hypot(s.x-linkStartP.x,s.y-linkStartP.y)),s.x+14*VS,s.y-6*VS);
+  }
+
+  // connect preview
+  if(mode==='connect'&&connectSrcP){
+    ctx.setLineDash([4*VS,6*VS]);ctx.strokeStyle='#e8a33d';ctx.lineWidth=1.5*VS;
+    ctx.beginPath();ctx.moveTo(connectSrcP.x,connectSrcP.y);ctx.lineTo(mouse.x,mouse.y);ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  const now=performance.now();
+  sampleTraces(now);
+  drawTraces(now);
+
+  // particles
+  const deg=new Map();
+  links.forEach(L=>{deg.set(L.a,(deg.get(L.a)||0)+1);deg.set(L.b,(deg.get(L.b)||0)+1);});
+  particles.forEach((p,i)=>{
+    if(!p)return;
+    const hot=(i===hoverP);
+    const src=(connectSrcP===p);
+    if(p.pin){drawGroundSymbol(p);}
+    else{
+      const d=deg.get(i)||0;
+      ctx.fillStyle=hot?'#e8a33d':'#cfe0f4';
+      ctx.beginPath();ctx.arc(p.x,p.y,(d>1?7:5)*VS,0,Math.PI*2);ctx.fill();
+    }
+    if(traces.has(p)){
+      ctx.strokeStyle='rgba(196,132,252,.75)';ctx.lineWidth=1.5*VS;
+      ctx.beginPath();ctx.arc(p.x,p.y,9*VS,0,Math.PI*2);ctx.stroke();
+    }
+    if(src){
+      ctx.strokeStyle='#e8a33d';ctx.lineWidth=2*VS;
+      ctx.beginPath();ctx.arc(p.x,p.y,12*VS,0,Math.PI*2);ctx.stroke();
+    }else if(hot&&!p.pin){
+      ctx.strokeStyle='rgba(232,163,61,.6)';ctx.lineWidth=1.5*VS;
+      ctx.beginPath();ctx.arc(p.x,p.y,10*VS,0,Math.PI*2);ctx.stroke();
+    }
+  });
+
+  drawAngleLocks();
+  drawMeasures();
+
+  requestAnimationFrame(draw);
+}
+
+// ---------- angle locks & measuring chains: drawing ----------
+function drawAngleLocks(){
+  if(!angles.length)return;
+  angles=angles.filter(angleValid);
+  ctx.font=(11*VS)+'px system-ui,sans-serif';ctx.textAlign='center';
+  for(const A of angles){
+    const li1=links.indexOf(A.l1),li2=links.indexOf(A.l2);
+    if(li1<0||li2<0)continue;
+    const pi=sharedEndpoint(li1,li2);
+    if(pi<0)continue;
+    const P=particles[pi];
+    const pa=particles[A.l1.a===pi?A.l1.b:A.l1.a];
+    const pb=particles[A.l2.a===pi?A.l2.b:A.l2.a];
+    if(!pa||!pb)continue;
+    const thA=Math.atan2(pa.y-P.y,pa.x-P.x);
+    const cur=signedAngleAt(P,pa,pb);
+    ctx.strokeStyle='rgba(232,163,61,.85)';ctx.lineWidth=2*VS;
+    ctx.beginPath();ctx.arc(P.x,P.y,18*VS,thA,thA+cur,cur<0);ctx.stroke();
+    const mid=thA+cur/2;
+    ctx.fillStyle='#e8a33d';
+    ctx.fillText(fmtDeg(A.target),P.x+Math.cos(mid)*32*VS,P.y+Math.sin(mid)*32*VS+4*VS);
+  }
+}
+
+function drawMeasures(){
+  measures=measures.filter(ch=>ch.pts.length>1&&ch.pts.every(p=>p&&particles.indexOf(p)>=0));
+  ctx.font=(11*VS)+'px system-ui,sans-serif';ctx.textAlign='center';
+  const chains=measureChain?measures.concat([measureChain]):measures;
+  for(const ch of chains){
+    const pts=ch.pts;
+    ctx.strokeStyle='rgba(87,199,165,.9)';ctx.lineWidth=1.5*VS;
+    ctx.setLineDash([3*VS,5*VS]);
+    for(let k=0;k<pts.length-1;k++){
+      const a=pts[k],b=pts[k+1];
+      if(!a||!b)continue;
+      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+      ctx.fillStyle='#57c7a5';
+      ctx.fillText(Math.round(Math.hypot(b.x-a.x,b.y-a.y)),(a.x+b.x)/2,(a.y+b.y)/2-7*VS);
+    }
+    ctx.setLineDash([]);
+    for(let k=1;k<pts.length-1;k++){
+      const P=pts[k],A=pts[k-1],B=pts[k+1];
+      if(!P||!A||!B)continue;
+      const thA=Math.atan2(A.y-P.y,A.x-P.x);
+      const cur=signedAngleAt(P,A,B);
+      ctx.strokeStyle='rgba(87,199,165,.9)';ctx.lineWidth=1.5*VS;
+      ctx.beginPath();ctx.arc(P.x,P.y,16*VS,thA,thA+cur,cur<0);ctx.stroke();
+      const mid=thA+cur/2;
+      ctx.fillStyle='#57c7a5';
+      ctx.fillText((Math.abs(cur)*180/Math.PI).toFixed(1)+'°',P.x+Math.cos(mid)*28*VS,P.y+Math.sin(mid)*28*VS+4*VS);
+    }
+  }
+  // live rubber band while building a chain
+  if(measureChain&&measureChain.pts.length){
+    const last=measureChain.pts[measureChain.pts.length-1];
+    if(last){
+      ctx.setLineDash([3*VS,5*VS]);ctx.strokeStyle='rgba(87,199,165,.5)';ctx.lineWidth=1.5*VS;
+      ctx.beginPath();ctx.moveTo(last.x,last.y);ctx.lineTo(mouse.x,mouse.y);ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle='rgba(87,199,165,.8)';ctx.textAlign='center';
+      ctx.fillText(Math.round(Math.hypot(mouse.x-last.x,mouse.y-last.y)),(last.x+mouse.x)/2,(last.y+mouse.y)/2-7*VS);
+    }
+  }
+}
+
+// ---------- modals: bar (length) & joint (angles, trace, delete) ----------
+const overlay=document.getElementById('overlay');
+const mTitle=document.getElementById('mTitle');
+const mLen=document.getElementById('mLen');
+const mLenRow=document.getElementById('mLenRow');
+const mAngleRows=document.getElementById('mAngleRows');
+const mApplyBtn=document.getElementById('mApply');
+const mDeleteBtn=document.getElementById('mDelete');
+
+function openBarModal(li){
+  if(!links[li])return;
+  modalLink=li;modalJointP=null;modalRows=[];
+  mTitle.textContent='Bar '+(li+1)+' of '+links.length+' — current length '+Math.round(links[li].len);
+  mLen.value=Math.round(links[li].len);
+  mLenRow.style.display='';
+  mApplyBtn.textContent='Apply';
+  mDeleteBtn.textContent='Delete bar';
+  mAngleRows.innerHTML='';
+  const d=document.createElement('div');d.className='mhint';
+  d.textContent='Angle locks between bars live in the joint modal — right-click a joint.';
+  mAngleRows.append(d);
+  overlay.classList.remove('hidden');
+  mLen.focus();mLen.select();
+}
+
+function openJointModal(P){
+  if(!P)return;
+  const pi=particles.indexOf(P);
+  if(pi<0)return;
+  modalJointP=P;modalLink=null;modalRows=[];
+  const inc=[];links.forEach((L,oi)=>{if(L.a===pi||L.b===pi)inc.push(oi);});
+  mTitle.textContent='Joint — '+inc.length+' bar'+(inc.length===1?'':'s')+' attached'+(P.pin?', grounded':'');
+  mLenRow.style.display='none';
+  mApplyBtn.textContent='Apply angles';
+  mDeleteBtn.textContent='Delete joint';
+  mAngleRows.innerHTML='';
+  for(let x=0;x<inc.length;x++)for(let y=x+1;y<inc.length;y++){
+    const li=inc[x],lj=inc[y];
+    const ex=anglePairIndex(links[li],links[lj]);
+    const row=document.createElement('div');row.className='mrow';
+    const lbl=document.createElement('span');
+    lbl.textContent='Angle #'+(li+1)+' ↔ #'+(lj+1)+':';
+    const inp=document.createElement('input');inp.type='number';inp.step='any';inp.placeholder='none';
+    if(ex>=0)inp.value=(((angles[ex].target*180/Math.PI)%360+360)%360).toFixed(1);
+    row.append(lbl,inp);
+    mAngleRows.append(row);
+    modalRows.push({i:li,j:lj,inp:inp});
+  }
+  const trow=document.createElement('div');trow.className='mrow';
+  const tbtn=document.createElement('button');
+  const syncT=()=>{tbtn.textContent=traces.has(modalJointP)?'Trace path: on':'Trace path: off';};
+  tbtn.addEventListener('click',()=>{toggleTrace(modalJointP);syncT();});
+  syncT();
+  trow.append(tbtn);
+  mAngleRows.append(trow);
+  const d=document.createElement('div');d.className='mhint';
+  d.textContent=modalRows.length
+    ? 'Angle rows: enter a value to lock the angle between those two bars at this joint; empty or 0 removes the lock. Apply snaps the mechanism.'
+    : 'Fewer than two bars at this joint — no angle to lock. The trace toggle and delete still work.';
+  mAngleRows.append(d);
+  overlay.classList.remove('hidden');
+}
+
+function applyJointModal(){
+  if(!modalJointP)return;
+  const pi=particles.indexOf(modalJointP);
+  if(pi>=0){
+    for(const r of modalRows){
+      const A=links[r.i],B=links[r.j];
+      if(!A||!B)continue;
+      const val=parseFloat(r.inp.value);
+      const ex=anglePairIndex(A,B);
+      if(isFinite(val)&&val!==0){
+        const target=val*Math.PI/180;
+        if(ex>=0)angles[ex].target=target;
+        else angles.push({l1:A,l2:B,pivot:particles[pi],target:target});
+      }else if(ex>=0){angles.splice(ex,1);}
+    }
+    solve();
+  }
+  closeModal();
+}
+
+function closeModal(){overlay.classList.add('hidden');modalLink=null;modalJointP=null;modalRows=[];}
+
+function applyModal(){
+  if(modalLink==null)return;
+  const L=links[modalLink];
+  if(L){
+    const v=parseFloat(mLen.value);
+    if(isFinite(v)&&v>0){
+      L.len=v;
+      const a=particles[L.a],b=particles[L.b];
+      if(a&&b){
+        const dx=b.x-a.x,dy=b.y-a.y;const d=Math.hypot(dx,dy)||1;
+        b.x=a.x+dx/d*v;b.y=a.y+dy/d*v;
+      }
+    }
+    solve();
+  }
+  closeModal();
+}
+
+mApplyBtn.addEventListener('click',()=>{if(modalJointP)applyJointModal();else applyModal();});
+mDeleteBtn.addEventListener('click',()=>{
+  if(modalJointP){
+    const pi=particles.indexOf(modalJointP);
+    if(pi>=0){traces.delete(modalJointP);particles[pi]=null;rebuild();angles=angles.filter(angleValid);}
+  }else if(modalLink!=null&&links[modalLink]){links.splice(modalLink,1);angles=angles.filter(angleValid);hoverL=-1;}
+  closeModal();
+});
+document.getElementById('mClose').addEventListener('click',closeModal);
+overlay.addEventListener('pointerdown',e=>{if(e.target===overlay)closeModal();});
+mLen.addEventListener('keydown',e=>{if(e.key==='Enter')applyModal();});
+
+// ---------- demo preset: crank-rocker four-bar ----------
+function preset4bar(){
+  particles=[];links=[];angles=[];measures=[];measureChain=null;linkStartP=null;connectSrcP=null;dragState=null;angleSelL=null;hoverP=hoverL=-1;traces.clear();
+  const cx=W/2,cy=H/2+30;
+  const i1=addP(cx-150,cy,1);   // grounded crank pivot
+  const i2=addP(cx+150,cy,1);   // grounded rocker pivot
+  const C={x:cx-150,y:cy-80};   // crank end (crank length 80)
+  const r1=180,r2=260;          // rocker length, coupler length
+  const px=cx+150,py=cy;
+  const d=Math.hypot(C.x-px,C.y-py);
+  const a=(d*d+r1*r1-r2*r2)/(2*d);
+  const h=Math.sqrt(Math.max(0,r1*r1-a*a));
+  const ux=(C.x-px)/d,uy=(C.y-py)/d;
+  // R: distance r1 from pivot2, r2 from C  (perp of u is (-uy,ux))
+  const R={x:px+a*ux-h*uy,y:py+a*uy+h*ux};
+  const i3=addP(C.x,C.y,0);
+  const i4=addP(R.x,R.y,0);
+  addLink(i1,i3); // crank
+  addLink(i3,i4); // coupler
+  addLink(i4,i2); // rocker
+  addLink(i1,i2); // ground link
+  setMode('drag');
+}
+
+preset4bar();
+updateStatus();
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
